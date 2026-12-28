@@ -70,8 +70,9 @@ If DLQ is not configured, the message is simply acknowledged after reaching
 `MaxDeliver`. If publishing to DLQ fails, the original message is not acked so
 that task loss is not hidden.
 
-Set `MaxAge` in the DLQ stream configuration to automatically remove messages
-after the specified duration. Its zero value leaves message expiration disabled.
+The DLQ retains messages for 30 days from publication to the DLQ with no
+message count limit. Provisioning overrides any DLQ `MaxAge` setting. Before
+updating an existing DLQ, archive any messages older than 30 days that you need to keep.
 
 ### Connection Management
 
@@ -114,7 +115,6 @@ provisioner, err := natswrapper.NewProvisioner(natswrapper.ProvisionerConfig{
 			DLQ: &natswrapper.StreamConfig{
 				Name:     "SERVICE_NAME_TASKS_DLQ",
 				Subjects: []string{"service-name.tasks.dlq"},
-				MaxAge:   7 * 24 * time.Hour,
 			},
 			Consumers: []natswrapper.ConsumerProvisionConfig{
 				{

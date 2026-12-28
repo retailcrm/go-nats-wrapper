@@ -36,12 +36,14 @@ func (p *provisioner) Provision(ctx context.Context) error {
 	defer cancel()
 
 	for _, stream := range p.cfg.Streams {
-		if err := ensureStream(requestCtx, p.connection.js, stream.Stream); err != nil {
+		if _, err := p.connection.js.CreateOrUpdateStream(requestCtx, workStreamConfig(stream.Stream)); err != nil {
 			return err
 		}
 
 		if stream.DLQ != nil {
-			if err := ensureStream(requestCtx, p.connection.js, *stream.DLQ); err != nil {
+			dlq := workStreamConfig(*stream.DLQ)
+			dlq.MaxAge = stream.DLQ.MaxAge
+			if _, err := p.connection.js.CreateOrUpdateStream(requestCtx, dlq); err != nil {
 				return err
 			}
 		}
@@ -60,16 +62,17 @@ func (p *provisioner) Close() error {
 	return p.connection.Close()
 }
 
-func ensureStream(ctx context.Context, js jetstream.JetStream, cfg StreamConfig) error {
-	_, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:      cfg.Name,
-		Subjects:  cfg.Subjects,
-		Retention: jetstream.WorkQueuePolicy,
-		Replicas:  cfg.Replicas,
-		MaxAge:    cfg.MaxAge,
-	})
-
-	return err
+func workStreamConfig(cfg StreamConfig) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:              cfg.Name,
+		Subjects:          cfg.Subjects,
+		Retention:         jetstream.WorkQueuePolicy,
+		Replicas:          cfg.Replicas,
+		MaxMsgs:           -1,
+		MaxMsgsPerSubject: -1,
+		MaxBytes:          -1,
+		MaxAge:            0,
+	}
 }
 
 func ensurePullConsumer(
