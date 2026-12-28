@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"time"
 
+	natsdriver "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.uber.org/zap"
 )
@@ -129,7 +130,11 @@ func (c *pullConsumer) nakDelay() time.Duration {
 }
 
 func (c *pullConsumer) publishToDLQ(ctx context.Context, message jetstream.Msg) error {
-	_, err := c.publisher.Publish(ctx, c.cfg.DLQSubject, message.Data())
+	_, err := c.publisher.PublishMsg(ctx, &natsdriver.Msg{
+		Subject: c.cfg.DLQSubject,
+		Header:  message.Headers(),
+		Data:    message.Data(),
+	})
 
 	return err
 }

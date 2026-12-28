@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	natsdriver "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/retailcrm/go-nats-wrapper/natstest"
 	"github.com/stretchr/testify/mock"
@@ -49,7 +50,16 @@ func TestPullConsumerNack(t *testing.T) {
 				message.On("Metadata").Return(&jetstream.MsgMetadata{NumDelivered: 3}, nil).Once()
 				message.On("Data").Return(payload).Twice()
 				message.On("Ack").Return(nil).Once()
-				publisher.On("Publish", mock.Anything, "events.dlq", payload).Return(&jetstream.PubAck{
+				headers := natsdriver.Header{
+					"X-Trace-Id": {"abc"},
+					"X-Tag":      {"first", "second"},
+				}
+				message.On("Headers").Return(headers).Once()
+				publisher.On("PublishMsg", mock.Anything, &natsdriver.Msg{
+					Subject: "events.dlq",
+					Header:  headers,
+					Data:    payload,
+				}).Return(&jetstream.PubAck{
 					Stream:   "test",
 					Sequence: 1,
 				}, nil).Once()
@@ -72,7 +82,11 @@ func TestPullConsumerNack(t *testing.T) {
 				payload := []byte(`{"id":1}`)
 				message.On("Metadata").Return(&jetstream.MsgMetadata{NumDelivered: 3}, nil).Once()
 				message.On("Data").Return(payload).Twice()
-				publisher.On("Publish", mock.Anything, "events.dlq", payload).Return((*jetstream.PubAck)(nil), publishErr).Once()
+				message.On("Headers").Return(natsdriver.Header(nil)).Once()
+				publisher.On("PublishMsg", mock.Anything, &natsdriver.Msg{
+					Subject: "events.dlq",
+					Data:    payload,
+				}).Return((*jetstream.PubAck)(nil), publishErr).Once()
 
 				return message
 			},
