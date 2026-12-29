@@ -34,17 +34,26 @@ type StreamConfig struct {
 	Replicas int
 }
 
+// DLQConfig inherits subjects from the work stream with a dlq. prefix.
+type DLQConfig struct {
+	Name     string
+	Replicas int
+}
+
 type PullConsumerConfig struct {
 	JetStream       JetStreamConfig
 	Stream          string
 	Consumer        string
-	DLQSubject      string
+	DLQStream       string
 	NakDelay        time.Duration
 	NakDelayJitter  time.Duration
 	PullMaxMessages int
 }
 
 func (c PullConsumerConfig) validate() error {
+	if c.DLQStream != "" && c.DLQStream == c.Stream {
+		return errors.New("DLQStream must differ from Stream")
+	}
 	if c.NakDelay <= 0 {
 		return errors.New("NakDelay must be positive")
 	}
@@ -69,6 +78,15 @@ type ProvisionerConfig struct {
 
 func (c ProvisionerConfig) validate() error {
 	for _, stream := range c.Streams {
+		if len(stream.Stream.Subjects) == 0 {
+			return fmt.Errorf("stream %q requires at least one subject", stream.Stream.Name)
+		}
+		for _, subject := range stream.Stream.Subjects {
+			if overlapsDLQNamespace(subject) {
+				return fmt.Errorf("stream %q subject %q overlaps reserved %s namespace", stream.Stream.Name, subject, dlqSubject(">"))
+			}
+		}
+
 		if dlq := stream.DLQ; dlq != nil && (dlq.Name == "" || dlq.Name == stream.Stream.Name) {
 			return fmt.Errorf("stream %q requires a separate DLQ stream name", stream.Stream.Name)
 		}
@@ -85,7 +103,7 @@ func (c ProvisionerConfig) validate() error {
 
 type StreamProvisionConfig struct {
 	Stream    StreamConfig
-	DLQ       *StreamConfig
+	DLQ       *DLQConfig
 	Consumers []ConsumerProvisionConfig
 }
 

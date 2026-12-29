@@ -51,7 +51,7 @@ func NewPullConsumer(cfg PullConsumerConfig, logger *zap.Logger) (PullConsumer, 
 		return nil, err
 	}
 
-	limit, err := businessDeliveryLimit(consumer.CachedInfo().Config.MaxDeliver, cfg.DLQSubject != "")
+	limit, err := businessDeliveryLimit(consumer.CachedInfo().Config.MaxDeliver, cfg.DLQStream != "")
 	if err != nil {
 		_ = connection.Close()
 
@@ -70,7 +70,7 @@ func NewPullConsumer(cfg PullConsumerConfig, logger *zap.Logger) (PullConsumer, 
 		logger:             logger.With(zap.String("subsystem", cfg.Consumer)),
 	}
 
-	if cfg.DLQSubject != "" {
+	if cfg.DLQStream != "" {
 		cons.publisher = &streamPublisher{connection: connection}
 	}
 
@@ -177,8 +177,8 @@ func (c *pullConsumer) nakDelay() time.Duration {
 
 func (c *pullConsumer) publishToDLQ(ctx context.Context, message jetstream.Msg) error {
 	_, err := c.publisher.PublishMsg(ctx, &natsdriver.Msg{
-		Subject: c.cfg.DLQSubject,
-		Header:  message.Headers(),
+		Subject: dlqSubject(message.Subject()),
+		Header:  applicationHeaders(message.Headers()),
 		Data:    message.Data(),
 	}, jetstream.WithRetryAttempts(0))
 

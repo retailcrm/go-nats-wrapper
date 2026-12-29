@@ -21,14 +21,16 @@ func TestWorkStreamConfigDisablesRetentionLimits(t *testing.T) {
 }
 
 func TestDLQStreamConfig(t *testing.T) {
-	cfg := dlqStreamConfig(StreamConfig{
+	work := StreamConfig{Subjects: []string{"tasks.created", "tasks.payment.*", "tasks.delivery.>"}}
+	cfg := dlqStreamConfig(work, DLQConfig{
 		Name:     "FAILED_TASKS",
-		Subjects: []string{"tasks.failed"},
 		Replicas: 3,
 	})
 
 	require.Equal(t, "FAILED_TASKS", cfg.Name)
-	require.Equal(t, []string{"tasks.failed"}, cfg.Subjects)
+	require.Equal(t, []string{"dlq.tasks.created", "dlq.tasks.payment.*", "dlq.tasks.delivery.>"}, cfg.Subjects)
+	require.Equal(t, "tasks.created", work.Subjects[0])
+	require.Nil(t, cfg.SubjectTransform)
 	require.Equal(t, 3, cfg.Replicas)
 	require.Equal(t, jetstream.WorkQueuePolicy, cfg.Retention)
 	require.Equal(t, jetstream.FileStorage, cfg.Storage)
@@ -60,9 +62,9 @@ func TestProvisionRejectsMissingDurableBeforeApplyingChanges(t *testing.T) {
 	p := provisioner{
 		connection: &jetStreamConnection{js: js},
 		cfg: ProvisionerConfig{Streams: []StreamProvisionConfig{
-			{Stream: StreamConfig{Name: "FIRST"}},
+			{Stream: StreamConfig{Name: "FIRST", Subjects: []string{"first"}}},
 			{
-				Stream:    StreamConfig{Name: "TASKS"},
+				Stream:    StreamConfig{Name: "TASKS", Subjects: []string{"tasks"}},
 				Consumers: []ConsumerProvisionConfig{{MaxDeliver: 3}},
 			},
 		}},
@@ -79,12 +81,12 @@ func TestProvisionReservesDLQDeliveriesOnlyOnce(t *testing.T) {
 		connection: &jetStreamConnection{js: js, cfg: JetStreamConfig{OperationTimeout: time.Second}},
 		cfg: ProvisionerConfig{Streams: []StreamProvisionConfig{
 			{
-				Stream:    StreamConfig{Name: "EVENTS"},
-				DLQ:       &StreamConfig{Name: "EVENTS_DLQ"},
+				Stream:    StreamConfig{Name: "EVENTS", Subjects: []string{"events"}},
+				DLQ:       &DLQConfig{Name: "EVENTS_DLQ"},
 				Consumers: []ConsumerProvisionConfig{{Durable: "events", MaxDeliver: 2}},
 			},
 			{
-				Stream:    StreamConfig{Name: "TASKS"},
+				Stream:    StreamConfig{Name: "TASKS", Subjects: []string{"tasks"}},
 				Consumers: []ConsumerProvisionConfig{{Durable: "tasks", MaxDeliver: 2}},
 			},
 		}},
@@ -93,4 +95,21 @@ func TestProvisionReservesDLQDeliveriesOnlyOnce(t *testing.T) {
 		require.NoError(t, p.Provision(t.Context()))
 	}
 	require.Equal(t, []int{5, 2, 5, 2}, js.limits)
+}
+
+func TestProvisionRejectsMissingSubjectsBeforeApplyingChanges(t *testing.T) {
+	for _, dlq := range []*DLQConfig{nil, {Name: "FAILED"}} {
+		js := &recordingJetStream{}
+		p := provisioner{
+			connection: &jetStreamConnection{js: js},
+			cfg: ProvisionerConfig{Streams: []StreamProvisionConfig{
+				{Stream: StreamConfig{Name: "FIRST", Subjects: []string{"first"}}},
+				{Stream: StreamConfig{Name: "TASKS"}, DLQ: dlq},
+			}},
+		}
+
+		require.ErrorContains(t, p.Provision(t.Context()), `stream "TASKS" requires at least one subject`)
+		require.Zero(t, js.streamCalls)
+		require.Empty(t, js.limits)
+	}
 }

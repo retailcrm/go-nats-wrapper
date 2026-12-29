@@ -64,8 +64,8 @@ distributes tasks between them.
 
 Set `ConsumerProvisionConfig.MaxDeliver` to the positive number of business
 deliveries **N**. Configure `StreamProvisionConfig.DLQ` and the worker's
-`DLQSubject` together. At startup the worker reads the server limit once
-from `CachedInfo()` and subtracts three when `DLQSubject` is set. The server
+`DLQStream` together. At startup the worker reads the server limit once
+from `CachedInfo()` and subtracts three when `DLQStream` is set. The server
 limit must be finite and leave at least one business delivery.
 
 | Configuration | JetStream MaxDeliver | After the Nth business failure |
@@ -90,6 +90,13 @@ Old workers could process the additional deliveries as business tasks.
 Remove `MaxDeliver` from `PullConsumerConfig`. Restart workers after changing
 the server limit. A stale but valid limit can change how many deliveries
 reach the business handler.
+
+Every work stream must explicitly list at least one subject in `StreamConfig.Subjects`.
+Set `DLQStream` to the name in `StreamProvisionConfig.DLQ.Name`.
+The provisioner prefixes each work stream subject pattern with `dlq.`.
+For example, `tasks.*` becomes `dlq.tasks.*`, and the worker transfers
+`tasks.created` to `dlq.tasks.created`. Work streams cannot overlap `dlq.>`,
+even when they have no DLQ.
 
 When configured, the DLQ uses the supplied stream name and WorkQueue retention.
 It allows one consumer, and the provisioner creates none for the DLQ.
@@ -136,9 +143,8 @@ provisioner, err := natswrapper.NewProvisioner(natswrapper.ProvisionerConfig{
 				Name:     "SERVICE_NAME_TASKS",
 				Subjects: []string{"service-name.tasks"},
 			},
-			DLQ: &natswrapper.StreamConfig{
-				Name:     "SERVICE_NAME_TASKS_DLQ",
-				Subjects: []string{"service-name.tasks.dlq"},
+			DLQ: &natswrapper.DLQConfig{
+				Name: "SERVICE_NAME_TASKS_DLQ",
 			},
 			Consumers: []natswrapper.ConsumerProvisionConfig{
 				{
@@ -184,7 +190,7 @@ consumer, err := natswrapper.NewPullConsumer(natswrapper.PullConsumerConfig{
 	JetStream:                jetStream,
 	Stream:                   "SERVICE_NAME_TASKS",
 	Consumer:                 "SERVICE_NAME_TASKS",
-	DLQSubject:               "service-name.tasks.dlq",
+	DLQStream:                "SERVICE_NAME_TASKS_DLQ",
 	NakDelay:                 30 * time.Second,
 	NakDelayJitter:           time.Minute,
 	PullMaxMessages:          100,

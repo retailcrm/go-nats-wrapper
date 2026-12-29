@@ -43,12 +43,16 @@ func TestDeliverySequence(t *testing.T) {
 			publisher := &natstest.MockStreamPublisher{}
 			core, logs := observer.New(zap.ErrorLevel)
 			c := &pullConsumer{
-				cfg:                PullConsumerConfig{DLQSubject: "events.dlq", NakDelay: time.Minute},
+				cfg:                PullConsumerConfig{DLQStream: "EVENTS_DLQ", NakDelay: time.Minute},
 				businessDeliveries: 3,
 				messages:           messages, publisher: publisher, logger: zap.New(core),
 			}
 			payload := []byte("private payload")
-			headers := natsdriver.Header{"X-Tag": {"first", "second"}}
+			headers := natsdriver.Header{
+				"X-Tag":                {"first", "second"},
+				"Nats-Msg-Id":          {"original"},
+				"nAtS-Expected-Stream": {"EVENTS"},
+			}
 			for delivery := 1; delivery <= 6; delivery++ {
 				msg := &natstest.MockMessage{}
 				messages.pending = append(messages.pending, msg)
@@ -61,10 +65,13 @@ func TestDeliverySequence(t *testing.T) {
 					continue
 				}
 
+				msg.On("Subject").Return("events.created").Once()
 				msg.On("Data").Return(payload).Once()
 				msg.On("Headers").Return(headers).Once()
 				call := publisher.On("PublishMsg", mock.Anything, &natsdriver.Msg{
-					Subject: "events.dlq", Data: payload, Header: headers,
+					Subject: "dlq.events.created",
+					Data:    payload,
+					Header:  natsdriver.Header{"X-Tag": {"first", "second"}},
 				}, mock.Anything).Once()
 				if delivery > 3+tc.failures {
 					call.Return(&jetstream.PubAck{Stream: "EVENTS_DLQ"}, nil)
@@ -75,7 +82,7 @@ func TestDeliverySequence(t *testing.T) {
 				if delivery < 6 {
 					msg.On("NakWithDelay", time.Minute).Return(nil).Once()
 				} else {
-					msg.On("Subject").Return("events").Once()
+					msg.On("Subject").Return("events.created").Once()
 				}
 			}
 			next := &natstest.MockMessage{}
@@ -99,7 +106,7 @@ func TestDeliverySequence(t *testing.T) {
 				fields := logs.All()[0].ContextMap()
 				require.Equal(t, "EVENTS", fields["stream"])
 				require.Equal(t, "worker", fields["consumer"])
-				require.Equal(t, "events", fields["subject"])
+				require.Equal(t, "events.created", fields["subject"])
 				require.Equal(t, uint64(42), fields["stream_seq"])
 				require.Equal(t, uint64(6), fields["num_delivered"])
 				require.Equal(t, "dlq unavailable", fields["error"])
