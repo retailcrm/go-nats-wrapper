@@ -66,6 +66,7 @@ func workStreamConfig(cfg StreamConfig) jetstream.StreamConfig {
 		Name:              cfg.Name,
 		Subjects:          cfg.Subjects,
 		Retention:         jetstream.WorkQueuePolicy,
+		Storage:           jetstream.FileStorage,
 		Replicas:          cfg.Replicas,
 		MaxMsgs:           -1,
 		MaxMsgsPerSubject: -1,

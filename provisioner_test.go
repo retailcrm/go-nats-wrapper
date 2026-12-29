@@ -12,6 +12,7 @@ func TestWorkStreamConfigDisablesRetentionLimits(t *testing.T) {
 	cfg := workStreamConfig(StreamConfig{})
 
 	require.Equal(t, jetstream.WorkQueuePolicy, cfg.Retention)
+	require.Equal(t, jetstream.FileStorage, cfg.Storage)
 	require.Equal(t, int64(-1), cfg.MaxMsgs)
 	require.Equal(t, int64(-1), cfg.MaxMsgsPerSubject)
 	require.Equal(t, int64(-1), cfg.MaxBytes)
@@ -29,6 +30,7 @@ func TestDLQStreamConfig(t *testing.T) {
 	require.Equal(t, []string{"tasks.failed"}, cfg.Subjects)
 	require.Equal(t, 3, cfg.Replicas)
 	require.Equal(t, jetstream.WorkQueuePolicy, cfg.Retention)
+	require.Equal(t, jetstream.FileStorage, cfg.Storage)
 	require.Equal(t, 1, cfg.MaxConsumers)
 	require.Equal(t, 30*24*time.Hour, cfg.MaxAge)
 	require.Equal(t, int64(-1), cfg.MaxMsgs)
