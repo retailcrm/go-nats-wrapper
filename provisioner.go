@@ -2,6 +2,7 @@ package natswrapper
 
 import (
 	"context"
+	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 	"go.uber.org/zap"
@@ -41,9 +42,7 @@ func (p *provisioner) Provision(ctx context.Context) error {
 		}
 
 		if stream.DLQ != nil {
-			dlq := workStreamConfig(*stream.DLQ)
-			dlq.MaxAge = stream.DLQ.MaxAge
-			if _, err := p.connection.js.CreateOrUpdateStream(requestCtx, dlq); err != nil {
+			if _, err := p.connection.js.CreateOrUpdateStream(requestCtx, dlqStreamConfig(*stream.DLQ)); err != nil {
 				return err
 			}
 		}
@@ -73,6 +72,14 @@ func workStreamConfig(cfg StreamConfig) jetstream.StreamConfig {
 		MaxBytes:          -1,
 		MaxAge:            0,
 	}
+}
+
+func dlqStreamConfig(cfg StreamConfig) jetstream.StreamConfig {
+	dlq := workStreamConfig(cfg)
+	dlq.MaxConsumers = 1
+	dlq.MaxAge = 30 * 24 * time.Hour
+
+	return dlq
 }
 
 func ensurePullConsumer(

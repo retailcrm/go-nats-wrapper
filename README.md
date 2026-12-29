@@ -70,9 +70,12 @@ If DLQ is not configured, the message is simply acknowledged after reaching
 `MaxDeliver`. If publishing to DLQ fails, the original message is not acked so
 that task loss is not hidden.
 
-The DLQ retains messages for 30 days from publication to the DLQ with no
-message count limit. Provisioning overrides any DLQ `MaxAge` setting. Before
-updating an existing DLQ, archive any messages older than 30 days that you need to keep.
+When configured, the DLQ uses the supplied stream name and WorkQueue retention.
+It allows one consumer, and the provisioner creates none for the DLQ.
+Messages expire 30 days after publication to the DLQ. There are no limits on
+message count, per-subject count, or total bytes.
+
+Before updating an existing DLQ, archive any messages older than 30 days that you need to keep.
 
 ### Connection Management
 

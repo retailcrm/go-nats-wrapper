@@ -27,7 +27,6 @@ type StreamConfig struct {
 	Name     string
 	Subjects []string
 	Replicas int
-	MaxAge   time.Duration // Only applies to DLQ streams.
 }
 
 type PullConsumerConfig struct {
