@@ -27,6 +27,12 @@ Each configured consumer requires a stable `Durable` name. `Provision` rejects
 missing names before applying changes. Repeating the command with the same
 configuration updates resources in place and preserves consumer progress.
 
+Use `UPPER_SNAKE_CASE` for streams. Append `_DLQ` to the work stream name
+to name its DLQ. Use `lower_snake_case` for durable names and for each
+dot-separated subject token. For example, the `service_tasks` consumer reads
+`service_name.tasks` from `SERVICE_TASKS`. Failed tasks go to
+`dlq.service_name.tasks` in `SERVICE_TASKS_DLQ`.
+
 ### Publishing Tasks to a Stream
 
 `StreamPublisher` publishes a payload to a subject and returns a JetStream ack:
@@ -89,7 +95,8 @@ in the work stream. `NextMessage` continues looking for business deliveries.
 Explicit retries use a positive `NakDelay` plus optional random jitter in
 [0, `NakDelayJitter`]. If a worker stops before sending an ACK or NAK,
 JetStream redelivers after `AckWait`. Set it long enough to cover processing
-and the stream lookup, DLQ publish and acknowledgement timeouts. Each delivery counts even if a worker crashes.
+and the stream lookup, DLQ publish and acknowledgement timeouts. Each
+delivery counts even if a worker crashes.
 
 **Upgrade order.** Stop old workers, run provisioning, then start new workers.
 Old workers could process the additional deliveries as business tasks.
@@ -97,18 +104,24 @@ Remove `MaxDeliver` from `PullConsumerConfig`. Restart workers after changing
 the server limit. A stale but valid limit can change how many deliveries
 reach the business handler.
 
+### DLQ routing and retention
+
 Every work stream must explicitly list at least one subject in `StreamConfig.Subjects`.
 Set `DLQStream` to the name in `StreamProvisionConfig.DLQ.Name`.
 The provisioner prefixes each work stream subject pattern with `dlq.`.
 For example, `tasks.*` becomes `dlq.tasks.*`, and the worker transfers
 `tasks.created` to `dlq.tasks.created`. Work streams cannot overlap `dlq.>`,
-even when they have no DLQ.
+even when they have no DLQ. Grant the worker permission to publish to the
+derived DLQ subjects. The wrapper preserves the payload and all values of
+application headers. It removes `Nats-*` headers case-insensitively before
+setting the new publication headers.
 
 Each DLQ transfer uses `Nats-Msg-Id` of the form
 `dlq:<source stream name>@<creation time in Unix nanoseconds>:<source stream sequence>`.
 Workers need permission to request `$JS.API.STREAM.INFO.<source stream name>`
 on each transfer attempt. A failed lookup counts as a failed attempt.
-Retries within the DLQ duplicate window reuse the same ID, even across workers.
+Retries reuse the same ID across workers. JetStream suppresses duplicates
+only within the receiving stream's duplicate window.
 Recreating the source stream changes its creation time and therefore the ID.
 
 Set `StreamConfig.DuplicateWindow` and `DLQConfig.DuplicateWindow` independently
@@ -133,83 +146,123 @@ error observer.
 
 ## Usage Examples
 
-```go
-connection := natswrapper.ConnectionConfig{
-	Host:                "queue",
-	Port:                4222,
-	Name:                "service-name",
-	ConnectTimeout:      3 * time.Second,
-	ReconnectAttempts:   3,
-	ReconnectInterval:   time.Second,
-	ReconnectBufferSize: 8 << 20,
-	OnClosed: func(err error) {
-		// Trigger application shutdown or error reporting.
-	},
-}
+The following functions share one queue definition. Run `Provision` as a
+separate command with three replicas in production or one on a local server.
+With this configuration, JetStream allows six deliveries per message.
+Only the first three reach `handle`.
 
-jetStream := natswrapper.JetStreamConfig{
-	Connection:       connection,
+Create a publisher once per producer with `natswrapper.NewStreamPublisher`
+and `natswrapper.StreamPublisherConfig{JetStream: jetStream}`. Pass it to
+`Publish` for each task and close it on shutdown. Run `RunWorker` in each
+worker process with the same durable name. Pass a logger that records errors
+so exhausted transfers are visible.
+
+```go
+package tasks
+
+import (
+	"context"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	natswrapper "github.com/retailcrm/go-nats-wrapper"
+	"go.uber.org/zap"
+)
+
+const (
+	stream  = "SERVICE_TASKS"
+	dlq     = "SERVICE_TASKS_DLQ"
+	durable = "service_tasks"
+	subject = "service_name.tasks"
+)
+
+var jetStream = natswrapper.JetStreamConfig{
+	Connection: natswrapper.ConnectionConfig{
+		Host:                "queue",
+		Port:                4222,
+		Name:                "service_name",
+		ConnectTimeout:      3 * time.Second,
+		ReconnectAttempts:   3,
+		ReconnectInterval:   time.Second,
+		ReconnectBufferSize: 8 << 20,
+	},
 	OperationTimeout: 15 * time.Second,
 }
 
-provisioner, err := natswrapper.NewProvisioner(natswrapper.ProvisionerConfig{
-	JetStream: jetStream,
-	Streams: []natswrapper.StreamProvisionConfig{
-		{
-			Stream: natswrapper.StreamConfig{
-				Name:     "SERVICE_NAME_TASKS",
-				Subjects: []string{"service-name.tasks"},
-			},
-			DLQ: &natswrapper.DLQConfig{
-				Name: "SERVICE_NAME_TASKS_DLQ",
-			},
-			Consumers: []natswrapper.ConsumerProvisionConfig{
-				{
-					Durable:    "SERVICE_NAME_TASKS",
-					MaxDeliver: 3,
-					AckWait:    30 * time.Second,
-				},
+func Provision(ctx context.Context, logger *zap.Logger, replicas int) error {
+	queue := natswrapper.StreamProvisionConfig{
+		Stream: natswrapper.StreamConfig{
+			Name:     stream,
+			Subjects: []string{subject},
+			Replicas: replicas,
+		},
+		DLQ: &natswrapper.DLQConfig{
+			Name:     dlq,
+			Replicas: replicas,
+		},
+		Consumers: []natswrapper.ConsumerProvisionConfig{
+			{
+				Durable:    durable,
+				MaxDeliver: 3,
+				AckWait:    time.Minute,
 			},
 		},
-	},
-}, logger)
-if err != nil {
-	return err
+	}
+	p, err := natswrapper.NewProvisioner(natswrapper.ProvisionerConfig{
+		JetStream: jetStream,
+		Streams:   []natswrapper.StreamProvisionConfig{queue},
+	}, logger)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+
+	return p.Provision(ctx)
 }
-defer provisioner.Close()
 
-if err := provisioner.Provision(ctx); err != nil {
-	return err
-}
+func Publish(ctx context.Context, publisher natswrapper.StreamPublisher, payload []byte, requestID string) error {
+	if requestID == "" {
+		_, err := publisher.Publish(ctx, subject, payload)
+		return err
+	}
 
-publisher, err := natswrapper.NewStreamPublisher(natswrapper.StreamPublisherConfig{
-	JetStream: jetStream,
-}, logger)
-if err != nil {
-	return err
-}
-defer publisher.Close()
-
-_, err = publisher.Publish(ctx, "service-name.tasks", payload)
-
-_, err = publisher.PublishMsg(
-	ctx,
-	&nats.Msg{
-		Subject: "service-name.tasks",
+	_, err := publisher.PublishMsg(ctx, &nats.Msg{
+		Subject: subject,
 		Data:    payload,
-		Header: nats.Header{
-			"X-Request-Id": []string{requestID},
-		},
-	},
-)
+		Header:  nats.Header{"X-Request-Id": {requestID}},
+	})
+	return err
+}
 
-consumer, err := natswrapper.NewPullConsumer(natswrapper.PullConsumerConfig{
-	JetStream:                jetStream,
-	Stream:                   "SERVICE_NAME_TASKS",
-	Consumer:                 "SERVICE_NAME_TASKS",
-	DLQStream:                "SERVICE_NAME_TASKS_DLQ",
-	NakDelay:                 30 * time.Second,
-	NakDelayJitter:           time.Minute,
-	PullMaxMessages:          100,
-}, logger)
+func RunWorker(ctx context.Context, logger *zap.Logger, handle func(context.Context, []byte) error) error {
+	consumer, err := natswrapper.NewPullConsumer(natswrapper.PullConsumerConfig{
+		JetStream:       jetStream,
+		Stream:          stream,
+		Consumer:        durable,
+		DLQStream:       dlq,
+		NakDelay:        30 * time.Second,
+		NakDelayJitter:  5 * time.Second,
+		PullMaxMessages: 1,
+	}, logger)
+	if err != nil {
+		return err
+	}
+	defer consumer.Close()
+
+	for {
+		msg, err := consumer.NextMessage(ctx)
+		if err != nil {
+			return err
+		}
+		if err := handle(ctx, msg.Data()); err != nil {
+			if err := consumer.Nack(ctx, msg); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := consumer.Ack(ctx, msg); err != nil {
+			return err
+		}
+	}
+}
 ```
