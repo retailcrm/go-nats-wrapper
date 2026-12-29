@@ -75,15 +75,21 @@ limit must be finite and leave at least one business delivery.
 
 For example, with N = 3 the worker receives deliveries 1–3. On deliveries 4–6,
 `NextMessage` makes one DLQ publish attempt per delivery, with client retries
-disabled. A successful publish acknowledgement triggers an ACK of the original.
-If the first or second transfer fails, the wrapper requests a delayed retry.
+disabled. The wrapper sets `Nats-Expected-Stream` to `DLQStream` and calls
+`DoubleAck` on the original only after receiving a successful `PubAck` from
+that stream. If `DoubleAck` fails, `NextMessage` returns an error. The server
+may have received the ACK, so the wrapper sends no further acknowledgement.
+Redelivery is possible.
+
+JetStream checks the expected stream and the Go client validates the `PubAck`.
+After each of the first two publish errors the wrapper requests a delayed retry.
 After the third failure it logs an error and leaves the original unacknowledged
 in the work stream. `NextMessage` continues looking for business deliveries.
 
 Explicit retries use a positive `NakDelay` plus optional random jitter in
 [0, `NakDelayJitter`]. If a worker stops before sending an ACK or NAK,
 JetStream redelivers after `AckWait`. Set it long enough to cover processing
-and the DLQ publish timeout. Each delivery counts even if a worker crashes.
+and both the DLQ publish and acknowledgement timeouts. Each delivery counts even if a worker crashes.
 
 **Upgrade order.** Stop old workers, run provisioning, then start new workers.
 Old workers could process the additional deliveries as business tasks.

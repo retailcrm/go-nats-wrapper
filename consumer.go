@@ -143,7 +143,13 @@ func (c *pullConsumer) transferToDLQ(ctx context.Context, msg jetstream.Msg, met
 
 	err := c.publishToDLQ(ctx, msg)
 	if err == nil {
-		return msg.Ack()
+		ackCtx, cancel := c.connection.operationContext(ctx)
+		defer cancel()
+
+		if err := msg.DoubleAck(ackCtx); err != nil {
+			return fmt.Errorf("DLQ publication confirmed, original ack uncertain for %s sequence %d: %w", meta.Stream, meta.Sequence.Stream, err)
+		}
+		return nil
 	}
 
 	if attempt < dlqDeliveries {
@@ -153,7 +159,8 @@ func (c *pullConsumer) transferToDLQ(ctx context.Context, msg jetstream.Msg, met
 	}
 
 	// Leave the original unacknowledged for operator recovery.
-	c.logger.Error("DLQ delivery attempts exhausted",
+	c.logger.Error(
+		"DLQ delivery attempts exhausted",
 		zap.String("stream", meta.Stream),
 		zap.String("consumer", meta.Consumer),
 		zap.String("subject", msg.Subject()),
@@ -176,11 +183,15 @@ func (c *pullConsumer) nakDelay() time.Duration {
 }
 
 func (c *pullConsumer) publishToDLQ(ctx context.Context, message jetstream.Msg) error {
-	_, err := c.publisher.PublishMsg(ctx, &natsdriver.Msg{
-		Subject: dlqSubject(message.Subject()),
-		Header:  applicationHeaders(message.Headers()),
-		Data:    message.Data(),
-	}, jetstream.WithRetryAttempts(0))
+	_, err := c.publisher.PublishMsg(
+		ctx, &natsdriver.Msg{
+			Subject: dlqSubject(message.Subject()),
+			Header:  applicationHeaders(message.Headers()),
+			Data:    message.Data(),
+		},
+		jetstream.WithRetryAttempts(0),
+		jetstream.WithExpectStream(c.cfg.DLQStream),
+	)
 
 	return err
 }

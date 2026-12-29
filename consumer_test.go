@@ -1,6 +1,7 @@
 package natswrapper
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -43,6 +44,7 @@ func TestDeliverySequence(t *testing.T) {
 			publisher := &natstest.MockStreamPublisher{}
 			core, logs := observer.New(zap.ErrorLevel)
 			c := &pullConsumer{
+				connection:         &jetStreamConnection{cfg: JetStreamConfig{OperationTimeout: time.Second}},
 				cfg:                PullConsumerConfig{DLQStream: "EVENTS_DLQ", NakDelay: time.Minute},
 				businessDeliveries: 3,
 				messages:           messages, publisher: publisher, logger: zap.New(core),
@@ -72,10 +74,10 @@ func TestDeliverySequence(t *testing.T) {
 					Subject: "dlq.events.created",
 					Data:    payload,
 					Header:  natsdriver.Header{"X-Tag": {"first", "second"}},
-				}, mock.Anything).Once()
+				}, mock.Anything, mock.Anything).Once()
 				if delivery > 3+tc.failures {
 					call.Return(&jetstream.PubAck{Stream: "EVENTS_DLQ"}, nil)
-					msg.On("Ack").Return(nil).Once()
+					msg.On("DoubleAck", mock.Anything).Return(nil).Once().NotBefore(call)
 					break
 				}
 				call.Return(nil, errors.New("dlq unavailable"))
@@ -94,7 +96,7 @@ func TestDeliverySequence(t *testing.T) {
 				require.NoError(t, err)
 				require.Same(t, expected, got)
 				require.NoError(t, c.Nack(t.Context(), got))
-				publisher.AssertNotCalled(t, "PublishMsg", mock.Anything, mock.Anything, mock.Anything)
+				publisher.AssertNumberOfCalls(t, "PublishMsg", 0)
 			}
 			got, err := c.NextMessage(t.Context())
 			require.NoError(t, err)
@@ -160,4 +162,29 @@ func TestInvalidPullConsumerConfig(t *testing.T) {
 		_, err := NewPullConsumer(cfg, nil)
 		require.Error(t, err)
 	}
+}
+
+func TestDLQDoubleAckTimeout(t *testing.T) {
+	msg := &natstest.MockMessage{}
+	publisher := &natstest.MockStreamPublisher{}
+	c := &pullConsumer{
+		cfg:                PullConsumerConfig{DLQStream: "FAILED"},
+		connection:         &jetStreamConnection{cfg: JetStreamConfig{OperationTimeout: time.Second}},
+		businessDeliveries: 3,
+		publisher:          publisher,
+	}
+	msg.On("Subject").Return("events.created").Once()
+	msg.On("Data").Return([]byte("data")).Once()
+	msg.On("Headers").Return(natsdriver.Header{}).Once()
+	call := publisher.On("PublishMsg", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(&jetstream.PubAck{Stream: "FAILED"}, nil).Once()
+	msg.On("DoubleAck", mock.MatchedBy(func(ctx context.Context) bool {
+		_, ok := ctx.Deadline()
+		return ok
+	})).Return(context.DeadlineExceeded).Once().NotBefore(call)
+
+	err := c.transferToDLQ(t.Context(), msg, &jetstream.MsgMetadata{Stream: "EVENTS", NumDelivered: 4})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	msg.AssertExpectations(t)
+	publisher.AssertExpectations(t)
 }
