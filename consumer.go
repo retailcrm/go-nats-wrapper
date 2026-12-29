@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"time"
 
@@ -31,8 +30,8 @@ type pullConsumer struct {
 }
 
 func NewPullConsumer(cfg PullConsumerConfig, logger *zap.Logger) (PullConsumer, error) {
-	if cfg.NakDelay <= 0 || cfg.NakDelayJitter < 0 || cfg.NakDelayJitter > math.MaxInt64-cfg.NakDelay {
-		return nil, errors.New("invalid retry delay or jitter")
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
 
 	ctx := context.Background()

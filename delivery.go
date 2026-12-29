@@ -1,22 +1,15 @@
 package natswrapper
 
-import (
-	"fmt"
-	"math"
-)
+import "fmt"
 
 const dlqDeliveries = 3
 
-func deliveryLimit(n int, hasDLQ bool) (int, error) {
-	if n <= 0 || (hasDLQ && n > math.MaxInt-dlqDeliveries) {
-		return 0, fmt.Errorf("invalid business delivery count %d", n)
-	}
-
+func deliveryLimit(n int, hasDLQ bool) int {
 	if hasDLQ {
-		return n + dlqDeliveries, nil
+		return n + dlqDeliveries
 	}
 
-	return n, nil
+	return n
 }
 
 func businessDeliveryLimit(maxDeliver int, hasDLQ bool) (uint64, error) {

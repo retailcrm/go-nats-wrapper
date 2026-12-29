@@ -15,16 +15,8 @@ func TestDeliveryLimit(t *testing.T) {
 		{1, true, 4},
 		{3, true, 6},
 		{3, false, 3},
-		{0, true, 0},
-		{-1, false, 0},
 	} {
-		limit, err := deliveryLimit(tc.n, tc.dlq)
-		if tc.want == 0 {
-			require.Error(t, err)
-			continue
-		}
-		require.NoError(t, err)
-		require.Equal(t, tc.want, limit)
+		require.Equal(t, tc.want, deliveryLimit(tc.n, tc.dlq))
 	}
 }
 

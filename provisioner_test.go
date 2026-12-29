@@ -41,16 +41,36 @@ func TestDLQStreamConfig(t *testing.T) {
 
 type recordingJetStream struct {
 	jetstream.JetStream
-	limits []int
+	streamCalls int
+	limits      []int
 }
 
 func (js *recordingJetStream) CreateOrUpdateStream(context.Context, jetstream.StreamConfig) (jetstream.Stream, error) {
+	js.streamCalls++
 	return nil, nil
 }
 
 func (js *recordingJetStream) CreateOrUpdateConsumer(_ context.Context, _ string, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
 	js.limits = append(js.limits, cfg.MaxDeliver)
 	return nil, nil
+}
+
+func TestProvisionRejectsMissingDurableBeforeApplyingChanges(t *testing.T) {
+	js := &recordingJetStream{}
+	p := provisioner{
+		connection: &jetStreamConnection{js: js},
+		cfg: ProvisionerConfig{Streams: []StreamProvisionConfig{
+			{Stream: StreamConfig{Name: "FIRST"}},
+			{
+				Stream:    StreamConfig{Name: "TASKS"},
+				Consumers: []ConsumerProvisionConfig{{MaxDeliver: 3}},
+			},
+		}},
+	}
+
+	require.ErrorContains(t, p.Provision(t.Context()), "TASKS")
+	require.Zero(t, js.streamCalls)
+	require.Empty(t, js.limits)
 }
 
 func TestProvisionReservesDLQDeliveriesOnlyOnce(t *testing.T) {

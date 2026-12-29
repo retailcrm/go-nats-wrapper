@@ -1,6 +1,11 @@
 package natswrapper
 
-import "time"
+import (
+	"errors"
+	"fmt"
+	"math"
+	"time"
+)
 
 type ConnectionConfig struct {
 	Host                string
@@ -39,6 +44,20 @@ type PullConsumerConfig struct {
 	PullMaxMessages int
 }
 
+func (c PullConsumerConfig) validate() error {
+	if c.NakDelay <= 0 {
+		return errors.New("NakDelay must be positive")
+	}
+	if c.NakDelayJitter < 0 {
+		return errors.New("NakDelayJitter must be non-negative")
+	}
+	if c.NakDelayJitter > math.MaxInt64-c.NakDelay {
+		return errors.New("NakDelay + NakDelayJitter overflows time.Duration")
+	}
+
+	return nil
+}
+
 type StreamPublisherConfig struct {
 	JetStream JetStreamConfig
 }
@@ -46,6 +65,22 @@ type StreamPublisherConfig struct {
 type ProvisionerConfig struct {
 	JetStream JetStreamConfig
 	Streams   []StreamProvisionConfig
+}
+
+func (c ProvisionerConfig) validate() error {
+	for _, stream := range c.Streams {
+		if dlq := stream.DLQ; dlq != nil && (dlq.Name == "" || dlq.Name == stream.Stream.Name) {
+			return fmt.Errorf("stream %q requires a separate DLQ stream name", stream.Stream.Name)
+		}
+
+		for i, consumer := range stream.Consumers {
+			if err := consumer.validate(stream.DLQ != nil); err != nil {
+				return fmt.Errorf("stream %q consumer[%d]: %w", stream.Stream.Name, i, err)
+			}
+		}
+	}
+
+	return nil
 }
 
 type StreamProvisionConfig struct {
@@ -58,4 +93,16 @@ type ConsumerProvisionConfig struct {
 	Durable    string
 	MaxDeliver int // Business deliveries only. Provision adds three for streams with a DLQ.
 	AckWait    time.Duration
+}
+
+func (c ConsumerProvisionConfig) validate(hasDLQ bool) error {
+	// Without a durable name JetStream generates a new consumer on each run.
+	if c.Durable == "" {
+		return errors.New("durable consumer name is required")
+	}
+	if c.MaxDeliver <= 0 || (hasDLQ && c.MaxDeliver > math.MaxInt-dlqDeliveries) {
+		return fmt.Errorf("invalid business delivery count %d", c.MaxDeliver)
+	}
+
+	return nil
 }

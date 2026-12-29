@@ -33,6 +33,10 @@ func NewProvisioner(cfg ProvisionerConfig, logger *zap.Logger) (Provisioner, err
 }
 
 func (p *provisioner) Provision(ctx context.Context) error {
+	if err := p.cfg.validate(); err != nil {
+		return err
+	}
+
 	requestCtx, cancel := p.connection.operationContext(ctx)
 	defer cancel()
 
@@ -90,15 +94,10 @@ func ensurePullConsumer(
 	cfg ConsumerProvisionConfig,
 	hasDLQ bool,
 ) (jetstream.Consumer, error) {
-	limit, err := deliveryLimit(cfg.MaxDeliver, hasDLQ)
-	if err != nil {
-		return nil, err
-	}
-
 	return js.CreateOrUpdateConsumer(ctx, stream, jetstream.ConsumerConfig{
 		Durable:    cfg.Durable,
 		AckPolicy:  jetstream.AckExplicitPolicy,
-		MaxDeliver: limit,
+		MaxDeliver: deliveryLimit(cfg.MaxDeliver, hasDLQ),
 		AckWait:    cfg.AckWait,
 	})
 }

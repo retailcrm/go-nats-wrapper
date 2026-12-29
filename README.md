@@ -22,6 +22,11 @@ This allows queue definitions to be kept in the application config and NATS
 resources to be provisioned with a separate command before starting the API,
 producers, and workers.
 
+Keep resource names and configuration in version control with the application.
+Each configured consumer requires a stable `Durable` name. `Provision` rejects
+missing names before applying changes. Repeating the command with the same
+configuration updates resources in place and preserves consumer progress.
+
 ### Publishing Tasks to a Stream
 
 `StreamPublisher` publishes a payload to a subject and returns a JetStream ack:
