@@ -36,7 +36,6 @@ type PullConsumerConfig struct {
 	DLQSubject      string
 	NakDelay        time.Duration
 	NakDelayJitter  time.Duration
-	MaxDeliver      int
 	PullMaxMessages int
 }
 
@@ -57,6 +56,6 @@ type StreamProvisionConfig struct {
 
 type ConsumerProvisionConfig struct {
 	Durable    string
-	MaxDeliver int
+	MaxDeliver int // Business deliveries only. Provision adds three for streams with a DLQ.
 	AckWait    time.Duration
 }

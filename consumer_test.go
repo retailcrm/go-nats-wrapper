@@ -1,7 +1,6 @@
 package natswrapper
 
 import (
-	"context"
 	"errors"
 	"testing"
 	"time"
@@ -12,133 +11,146 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
-func TestPullConsumerNack(t *testing.T) {
-	metadataErr := errors.New("metadata unavailable")
-	publishErr := errors.New("dlq unavailable")
-	dataProvider := []struct {
-		name      string
-		setup     func(*pullConsumer, *natstest.MockMessage, *natstest.MockStreamPublisher) jetstream.Msg
-		wantError error
-	}{
-		{
-			name: "nacks message with delay when delivery limit has not been reached",
-			setup: func(_ *pullConsumer, message *natstest.MockMessage, _ *natstest.MockStreamPublisher) jetstream.Msg {
-				message.On("Metadata").Return(&jetstream.MsgMetadata{NumDelivered: 2}, nil).Once()
-				message.On("NakWithDelay", time.Minute).Return(nil).Once()
+type testMessages struct {
+	jetstream.MessagesContext
+	pending []jetstream.Msg
+}
 
-				return message
-			},
-		},
-		{
-			name: "adds random delay when configured",
-			setup: func(consumer *pullConsumer, message *natstest.MockMessage, _ *natstest.MockStreamPublisher) jetstream.Msg {
-				consumer.cfg.NakDelayJitter = time.Minute
-				message.On("Metadata").Return(&jetstream.MsgMetadata{NumDelivered: 2}, nil).Once()
-				message.On("NakWithDelay", mock.MatchedBy(func(delay time.Duration) bool {
-					return delay >= time.Minute && delay <= 2*time.Minute
-				})).Return(nil).Once()
-
-				return message
-			},
-		},
-		{
-			name: "publishes message to dlq and acknowledges it when delivery limit has been reached",
-			setup: func(_ *pullConsumer, message *natstest.MockMessage, publisher *natstest.MockStreamPublisher) jetstream.Msg {
-				payload := []byte(`{"id":1}`)
-				message.On("Metadata").Return(&jetstream.MsgMetadata{NumDelivered: 3}, nil).Once()
-				message.On("Data").Return(payload).Twice()
-				message.On("Ack").Return(nil).Once()
-				headers := natsdriver.Header{
-					"X-Trace-Id": {"abc"},
-					"X-Tag":      {"first", "second"},
-				}
-				message.On("Headers").Return(headers).Once()
-				publisher.On("PublishMsg", mock.Anything, &natsdriver.Msg{
-					Subject: "events.dlq",
-					Header:  headers,
-					Data:    payload,
-				}).Return(&jetstream.PubAck{
-					Stream:   "test",
-					Sequence: 1,
-				}, nil).Once()
-
-				return message
-			},
-		},
-		{
-			name: "nacks message with delay when metadata is unavailable",
-			setup: func(_ *pullConsumer, message *natstest.MockMessage, _ *natstest.MockStreamPublisher) jetstream.Msg {
-				message.On("Metadata").Return((*jetstream.MsgMetadata)(nil), metadataErr).Once()
-				message.On("NakWithDelay", time.Minute).Return(nil).Once()
-
-				return message
-			},
-		},
-		{
-			name: "does not acknowledge message when dlq publish fails",
-			setup: func(_ *pullConsumer, message *natstest.MockMessage, publisher *natstest.MockStreamPublisher) jetstream.Msg {
-				payload := []byte(`{"id":1}`)
-				message.On("Metadata").Return(&jetstream.MsgMetadata{NumDelivered: 3}, nil).Once()
-				message.On("Data").Return(payload).Twice()
-				message.On("Headers").Return(natsdriver.Header(nil)).Once()
-				publisher.On("PublishMsg", mock.Anything, &natsdriver.Msg{
-					Subject: "events.dlq",
-					Data:    payload,
-				}).Return((*jetstream.PubAck)(nil), publishErr).Once()
-
-				return message
-			},
-			wantError: publishErr,
-		},
-		{
-			name: "acknowledges message when dlq is disabled",
-			setup: func(consumer *pullConsumer, message *natstest.MockMessage, _ *natstest.MockStreamPublisher) jetstream.Msg {
-				consumer.cfg.DLQSubject = ""
-				consumer.publisher = nil
-				message.On("Metadata").Return(&jetstream.MsgMetadata{NumDelivered: 3}, nil).Once()
-				message.On("Data").Return([]byte(nil)).Once()
-				message.On("Ack").Return(nil).Once()
-
-				return message
-			},
-		},
-		{
-			name: "returns error when message is missing",
-			setup: func(_ *pullConsumer, _ *natstest.MockMessage, _ *natstest.MockStreamPublisher) jetstream.Msg {
-				return nil
-			},
-			wantError: ErrMessageRequired,
-		},
+func (m *testMessages) Next(_ ...jetstream.NextOpt) (jetstream.Msg, error) {
+	if len(m.pending) == 0 {
+		return nil, jetstream.ErrNoMessages
 	}
+	msg := m.pending[0]
+	m.pending = m.pending[1:]
+	return msg, nil
+}
 
-	for _, testCase := range dataProvider {
-		t.Run(testCase.name, func(t *testing.T) {
-			message := &natstest.MockMessage{}
+func TestDeliverySequence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int
+	}{
+		{"first transfer succeeds", 0},
+		{"second transfer succeeds", 1},
+		{"last transfer succeeds", 2},
+		{"all transfers fail", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			messages := &testMessages{}
 			publisher := &natstest.MockStreamPublisher{}
-			consumer := &pullConsumer{
-				cfg: PullConsumerConfig{
-					Stream:     "events_stream",
-					DLQSubject: "events.dlq",
-					NakDelay:   time.Minute,
-					MaxDeliver: 3,
-				},
-				publisher: publisher,
-				logger:    zap.NewNop(),
+			core, logs := observer.New(zap.ErrorLevel)
+			c := &pullConsumer{
+				cfg:                PullConsumerConfig{DLQSubject: "events.dlq", NakDelay: time.Minute},
+				businessDeliveries: 3,
+				messages:           messages, publisher: publisher, logger: zap.New(core),
 			}
-			msg := testCase.setup(consumer, message, publisher)
+			payload := []byte("private payload")
+			headers := natsdriver.Header{"X-Tag": {"first", "second"}}
+			for delivery := 1; delivery <= 6; delivery++ {
+				msg := &natstest.MockMessage{}
+				messages.pending = append(messages.pending, msg)
+				t.Cleanup(func() { msg.AssertExpectations(t) })
+				meta := &jetstream.MsgMetadata{Stream: "EVENTS", Consumer: "worker", NumDelivered: uint64(delivery)}
+				meta.Sequence.Stream = 42
+				msg.On("Metadata").Return(meta, nil).Once()
+				if delivery <= 3 {
+					msg.On("NakWithDelay", time.Minute).Return(nil).Once()
+					continue
+				}
 
-			err := consumer.Nack(context.Background(), msg)
-
-			if testCase.wantError != nil {
-				require.ErrorIs(t, err, testCase.wantError)
-			} else {
+				msg.On("Data").Return(payload).Once()
+				msg.On("Headers").Return(headers).Once()
+				call := publisher.On("PublishMsg", mock.Anything, &natsdriver.Msg{
+					Subject: "events.dlq", Data: payload, Header: headers,
+				}, mock.Anything).Once()
+				if delivery > 3+tc.failures {
+					call.Return(&jetstream.PubAck{Stream: "EVENTS_DLQ"}, nil)
+					msg.On("Ack").Return(nil).Once()
+					break
+				}
+				call.Return(nil, errors.New("dlq unavailable"))
+				if delivery < 6 {
+					msg.On("NakWithDelay", time.Minute).Return(nil).Once()
+				} else {
+					msg.On("Subject").Return("events").Once()
+				}
+			}
+			next := &natstest.MockMessage{}
+			next.On("Metadata").Return(&jetstream.MsgMetadata{NumDelivered: 1}, nil).Once()
+			messages.pending = append(messages.pending, next)
+			for range 3 {
+				expected := messages.pending[0]
+				got, err := c.NextMessage(t.Context())
 				require.NoError(t, err)
+				require.Same(t, expected, got)
+				require.NoError(t, c.Nack(t.Context(), got))
+				publisher.AssertNotCalled(t, "PublishMsg", mock.Anything, mock.Anything, mock.Anything)
 			}
-
-			message.AssertExpectations(t)
+			got, err := c.NextMessage(t.Context())
+			require.NoError(t, err)
+			require.Same(t, next, got)
 			publisher.AssertExpectations(t)
+			next.AssertExpectations(t)
+			if tc.failures == 3 {
+				require.Equal(t, 1, logs.Len())
+				fields := logs.All()[0].ContextMap()
+				require.Equal(t, "EVENTS", fields["stream"])
+				require.Equal(t, "worker", fields["consumer"])
+				require.Equal(t, "events", fields["subject"])
+				require.Equal(t, uint64(42), fields["stream_seq"])
+				require.Equal(t, uint64(6), fields["num_delivered"])
+				require.Equal(t, "dlq unavailable", fields["error"])
+				require.NotContains(t, fields, "payload")
+			} else {
+				require.Zero(t, logs.Len())
+			}
 		})
+	}
+}
+
+func TestNextMessageMetadataUnavailable(t *testing.T) {
+	msg := &natstest.MockMessage{}
+	cause := errors.New("metadata unavailable")
+	msg.On("Metadata").Return(nil, cause).Once()
+	c := &pullConsumer{publisher: &natstest.MockStreamPublisher{}, messages: &testMessages{pending: []jetstream.Msg{msg}}}
+	got, err := c.NextMessage(t.Context())
+	require.ErrorIs(t, err, cause)
+	require.Nil(t, got)
+	msg.AssertExpectations(t)
+}
+
+func TestNackWithoutDLQ(t *testing.T) {
+	c := &pullConsumer{
+		cfg:                PullConsumerConfig{NakDelay: time.Minute, NakDelayJitter: time.Minute},
+		businessDeliveries: 3,
+		logger:             zap.NewNop(),
+	}
+	require.ErrorIs(t, c.Nack(t.Context(), nil), ErrMessageRequired)
+	for _, count := range []uint64{2, 3} {
+		msg := &natstest.MockMessage{}
+		msg.On("Metadata").Return(&jetstream.MsgMetadata{NumDelivered: count}, nil).Once()
+		if count == 3 {
+			msg.On("Ack").Return(nil).Once()
+		} else {
+			msg.On("NakWithDelay", mock.MatchedBy(func(d time.Duration) bool {
+				return d >= time.Minute && d <= 2*time.Minute
+			})).Return(nil).Once()
+		}
+		require.NoError(t, c.Nack(t.Context(), msg))
+		msg.AssertExpectations(t)
+	}
+}
+
+func TestInvalidPullConsumerConfig(t *testing.T) {
+	for _, cfg := range []PullConsumerConfig{
+		{},
+		{NakDelay: -1},
+		{NakDelay: time.Second, NakDelayJitter: -1},
+	} {
+		_, err := NewPullConsumer(cfg, nil)
+		require.Error(t, err)
 	}
 }

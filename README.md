@@ -57,18 +57,34 @@ distributes tasks between them.
 
 ### Retry and DLQ
 
-On `Nack`, the wrapper checks the message metadata. While the delivery count is
-less than `MaxDeliver`, the message is returned to the queue with
-`NakWithDelay`. The delay is `NakDelay` plus a random duration from zero through
-`NakDelayJitter`, inclusive. Leave `NakDelayJitter` at zero to disable the
-random addition. When the delivery limit is reached, the message:
+Set `ConsumerProvisionConfig.MaxDeliver` to the positive number of business
+deliveries **N**. Configure `StreamProvisionConfig.DLQ` and the worker's
+`DLQSubject` together. At startup the worker reads the server limit once
+from `CachedInfo()` and subtracts three when `DLQSubject` is set. The server
+limit must be finite and leave at least one business delivery.
 
-* is published to `DLQSubject`, if it is configured;
-* is acknowledged with `Ack` so it does not loop in the main queue.
+| Configuration | JetStream MaxDeliver | After the Nth business failure |
+| --- | --- | --- |
+| With DLQ | N + 3 | Nack with delay. Only the wrapper handles the next three deliveries. |
+| Without DLQ | N | Acknowledge the original message. |
 
-If DLQ is not configured, the message is simply acknowledged after reaching
-`MaxDeliver`. If publishing to DLQ fails, the original message is not acked so
-that task loss is not hidden.
+For example, with N = 3 the worker receives deliveries 1–3. On deliveries 4–6,
+`NextMessage` makes one DLQ publish attempt per delivery, with client retries
+disabled. A successful publish acknowledgement triggers an ACK of the original.
+If the first or second transfer fails, the wrapper requests a delayed retry.
+After the third failure it logs an error and leaves the original unacknowledged
+in the work stream. `NextMessage` continues looking for business deliveries.
+
+Explicit retries use a positive `NakDelay` plus optional random jitter in
+[0, `NakDelayJitter`]. If a worker stops before sending an ACK or NAK,
+JetStream redelivers after `AckWait`. Set it long enough to cover processing
+and the DLQ publish timeout. Each delivery counts even if a worker crashes.
+
+**Upgrade order.** Stop old workers, run provisioning, then start new workers.
+Old workers could process the additional deliveries as business tasks.
+Remove `MaxDeliver` from `PullConsumerConfig`. Restart workers after changing
+the server limit. A stale but valid limit can change how many deliveries
+reach the business handler.
 
 When configured, the DLQ uses the supplied stream name and WorkQueue retention.
 It allows one consumer, and the provisioner creates none for the DLQ.
@@ -166,7 +182,6 @@ consumer, err := natswrapper.NewPullConsumer(natswrapper.PullConsumerConfig{
 	DLQSubject:               "service-name.tasks.dlq",
 	NakDelay:                 30 * time.Second,
 	NakDelayJitter:           time.Minute,
-	MaxDeliver:               3,
 	PullMaxMessages:          100,
 }, logger)
 ```

@@ -48,7 +48,7 @@ func (p *provisioner) Provision(ctx context.Context) error {
 		}
 
 		for _, consumer := range stream.Consumers {
-			if _, err := ensurePullConsumer(requestCtx, p.connection.js, stream.Stream.Name, consumer); err != nil {
+			if _, err := ensurePullConsumer(requestCtx, p.connection.js, stream.Stream.Name, consumer, stream.DLQ != nil); err != nil {
 				return err
 			}
 		}
@@ -88,11 +88,17 @@ func ensurePullConsumer(
 	js jetstream.JetStream,
 	stream string,
 	cfg ConsumerProvisionConfig,
+	hasDLQ bool,
 ) (jetstream.Consumer, error) {
+	limit, err := deliveryLimit(cfg.MaxDeliver, hasDLQ)
+	if err != nil {
+		return nil, err
+	}
+
 	return js.CreateOrUpdateConsumer(ctx, stream, jetstream.ConsumerConfig{
 		Durable:    cfg.Durable,
 		AckPolicy:  jetstream.AckExplicitPolicy,
-		MaxDeliver: cfg.MaxDeliver,
+		MaxDeliver: limit,
 		AckWait:    cfg.AckWait,
 	})
 }

@@ -1,6 +1,7 @@
 package natswrapper
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -36,4 +37,40 @@ func TestDLQStreamConfig(t *testing.T) {
 	require.Equal(t, int64(-1), cfg.MaxMsgs)
 	require.Equal(t, int64(-1), cfg.MaxMsgsPerSubject)
 	require.Equal(t, int64(-1), cfg.MaxBytes)
+}
+
+type recordingJetStream struct {
+	jetstream.JetStream
+	limits []int
+}
+
+func (js *recordingJetStream) CreateOrUpdateStream(context.Context, jetstream.StreamConfig) (jetstream.Stream, error) {
+	return nil, nil
+}
+
+func (js *recordingJetStream) CreateOrUpdateConsumer(_ context.Context, _ string, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	js.limits = append(js.limits, cfg.MaxDeliver)
+	return nil, nil
+}
+
+func TestProvisionReservesDLQDeliveriesOnlyOnce(t *testing.T) {
+	js := &recordingJetStream{}
+	p := provisioner{
+		connection: &jetStreamConnection{js: js, cfg: JetStreamConfig{OperationTimeout: time.Second}},
+		cfg: ProvisionerConfig{Streams: []StreamProvisionConfig{
+			{
+				Stream:    StreamConfig{Name: "EVENTS"},
+				DLQ:       &StreamConfig{Name: "EVENTS_DLQ"},
+				Consumers: []ConsumerProvisionConfig{{Durable: "events", MaxDeliver: 2}},
+			},
+			{
+				Stream:    StreamConfig{Name: "TASKS"},
+				Consumers: []ConsumerProvisionConfig{{Durable: "tasks", MaxDeliver: 2}},
+			},
+		}},
+	}
+	for range 2 {
+		require.NoError(t, p.Provision(t.Context()))
+	}
+	require.Equal(t, []int{5, 2, 5, 2}, js.limits)
 }
