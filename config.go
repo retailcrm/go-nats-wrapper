@@ -29,15 +29,17 @@ type JetStreamConfig struct {
 }
 
 type StreamConfig struct {
-	Name     string
-	Subjects []string
-	Replicas int
+	Name            string
+	Subjects        []string
+	Replicas        int
+	DuplicateWindow time.Duration // Zero uses the JetStream default.
 }
 
 // DLQConfig inherits subjects from the work stream with a dlq. prefix.
 type DLQConfig struct {
-	Name     string
-	Replicas int
+	Name            string
+	Replicas        int
+	DuplicateWindow time.Duration // Zero uses the JetStream default.
 }
 
 type PullConsumerConfig struct {

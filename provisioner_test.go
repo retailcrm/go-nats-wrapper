@@ -20,6 +20,19 @@ func TestWorkStreamConfigDisablesRetentionLimits(t *testing.T) {
 	require.Zero(t, cfg.MaxAge)
 }
 
+func TestDuplicateWindows(t *testing.T) {
+	work := StreamConfig{Subjects: []string{"tasks"}}
+	dlq := DLQConfig{Name: "FAILED_TASKS"}
+	require.Zero(t, workStreamConfig(work).Duplicates)
+
+	work.DuplicateWindow = time.Minute
+	require.Equal(t, time.Minute, workStreamConfig(work).Duplicates)
+	require.Zero(t, dlqStreamConfig(work, dlq).Duplicates)
+
+	dlq.DuplicateWindow = 3 * time.Minute
+	require.Equal(t, 3*time.Minute, dlqStreamConfig(work, dlq).Duplicates)
+}
+
 func TestDLQStreamConfig(t *testing.T) {
 	work := StreamConfig{Subjects: []string{"tasks.created", "tasks.payment.*", "tasks.delivery.>"}}
 	cfg := dlqStreamConfig(work, DLQConfig{

@@ -141,7 +141,7 @@ func (c *pullConsumer) transferToDLQ(ctx context.Context, msg jetstream.Msg, met
 		return fmt.Errorf("unexpected DLQ delivery %d for %s/%s", meta.NumDelivered, meta.Stream, meta.Consumer)
 	}
 
-	err := c.publishToDLQ(ctx, msg)
+	err := c.publishToDLQ(ctx, msg, meta)
 	if err == nil {
 		ackCtx, cancel := c.connection.operationContext(ctx)
 		defer cancel()
@@ -182,15 +182,29 @@ func (c *pullConsumer) nakDelay() time.Duration {
 	return c.cfg.NakDelay + jitter
 }
 
-func (c *pullConsumer) publishToDLQ(ctx context.Context, message jetstream.Msg) error {
-	_, err := c.publisher.PublishMsg(
-		ctx, &natsdriver.Msg{
+func (c *pullConsumer) publishToDLQ(ctx context.Context, message jetstream.Msg, meta *jetstream.MsgMetadata) error {
+	infoCtx, cancel := c.connection.operationContext(ctx)
+	stream, err := c.connection.js.Stream(infoCtx, meta.Stream)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("read source stream %q for DLQ: %w", meta.Stream, err)
+	}
+
+	id, err := dlqMessageID(stream.CachedInfo(), meta)
+	if err != nil {
+		return err
+	}
+
+	_, err = c.publisher.PublishMsg(
+		ctx,
+		&natsdriver.Msg{
 			Subject: dlqSubject(message.Subject()),
 			Header:  applicationHeaders(message.Headers()),
 			Data:    message.Data(),
 		},
 		jetstream.WithRetryAttempts(0),
 		jetstream.WithExpectStream(c.cfg.DLQStream),
+		jetstream.WithMsgID(id),
 	)
 
 	return err

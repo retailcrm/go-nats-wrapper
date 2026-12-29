@@ -89,7 +89,7 @@ in the work stream. `NextMessage` continues looking for business deliveries.
 Explicit retries use a positive `NakDelay` plus optional random jitter in
 [0, `NakDelayJitter`]. If a worker stops before sending an ACK or NAK,
 JetStream redelivers after `AckWait`. Set it long enough to cover processing
-and both the DLQ publish and acknowledgement timeouts. Each delivery counts even if a worker crashes.
+and the stream lookup, DLQ publish and acknowledgement timeouts. Each delivery counts even if a worker crashes.
 
 **Upgrade order.** Stop old workers, run provisioning, then start new workers.
 Old workers could process the additional deliveries as business tasks.
@@ -103,6 +103,17 @@ The provisioner prefixes each work stream subject pattern with `dlq.`.
 For example, `tasks.*` becomes `dlq.tasks.*`, and the worker transfers
 `tasks.created` to `dlq.tasks.created`. Work streams cannot overlap `dlq.>`,
 even when they have no DLQ.
+
+Each DLQ transfer uses `Nats-Msg-Id` of the form
+`dlq:<source stream name>@<creation time in Unix nanoseconds>:<source stream sequence>`.
+Workers need permission to request `$JS.API.STREAM.INFO.<source stream name>`
+on each transfer attempt. A failed lookup counts as a failed attempt.
+Retries within the DLQ duplicate window reuse the same ID, even across workers.
+Recreating the source stream changes its creation time and therefore the ID.
+
+Set `StreamConfig.DuplicateWindow` and `DLQConfig.DuplicateWindow` independently
+to control how long each stream tracks `Nats-Msg-Id` values. Leave either field
+at zero to use the JetStream default for that stream.
 
 When configured, the DLQ uses the supplied stream name and WorkQueue retention.
 It allows one consumer, and the provisioner creates none for the DLQ.

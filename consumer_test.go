@@ -15,6 +15,22 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
+type sourceJetStream struct {
+	jetstream.JetStream
+}
+
+func (sourceJetStream) Stream(context.Context, string) (jetstream.Stream, error) {
+	return sourceStream{}, nil
+}
+
+type sourceStream struct {
+	jetstream.Stream
+}
+
+func (sourceStream) CachedInfo() *jetstream.StreamInfo {
+	return &jetstream.StreamInfo{Created: time.Unix(1, 0)}
+}
+
 type testMessages struct {
 	jetstream.MessagesContext
 	pending []jetstream.Msg
@@ -44,7 +60,7 @@ func TestDeliverySequence(t *testing.T) {
 			publisher := &natstest.MockStreamPublisher{}
 			core, logs := observer.New(zap.ErrorLevel)
 			c := &pullConsumer{
-				connection:         &jetStreamConnection{cfg: JetStreamConfig{OperationTimeout: time.Second}},
+				connection:         &jetStreamConnection{js: sourceJetStream{}, cfg: JetStreamConfig{OperationTimeout: time.Second}},
 				cfg:                PullConsumerConfig{DLQStream: "EVENTS_DLQ", NakDelay: time.Minute},
 				businessDeliveries: 3,
 				messages:           messages, publisher: publisher, logger: zap.New(core),
@@ -61,6 +77,7 @@ func TestDeliverySequence(t *testing.T) {
 				t.Cleanup(func() { msg.AssertExpectations(t) })
 				meta := &jetstream.MsgMetadata{Stream: "EVENTS", Consumer: "worker", NumDelivered: uint64(delivery)}
 				meta.Sequence.Stream = 42
+				meta.Timestamp = time.Unix(2, 0)
 				msg.On("Metadata").Return(meta, nil).Once()
 				if delivery <= 3 {
 					msg.On("NakWithDelay", time.Minute).Return(nil).Once()
@@ -74,7 +91,7 @@ func TestDeliverySequence(t *testing.T) {
 					Subject: "dlq.events.created",
 					Data:    payload,
 					Header:  natsdriver.Header{"X-Tag": {"first", "second"}},
-				}, mock.Anything, mock.Anything).Once()
+				}, mock.Anything, mock.Anything, mock.Anything).Once()
 				if delivery > 3+tc.failures {
 					call.Return(&jetstream.PubAck{Stream: "EVENTS_DLQ"}, nil)
 					msg.On("DoubleAck", mock.Anything).Return(nil).Once().NotBefore(call)
@@ -169,21 +186,23 @@ func TestDLQDoubleAckTimeout(t *testing.T) {
 	publisher := &natstest.MockStreamPublisher{}
 	c := &pullConsumer{
 		cfg:                PullConsumerConfig{DLQStream: "FAILED"},
-		connection:         &jetStreamConnection{cfg: JetStreamConfig{OperationTimeout: time.Second}},
+		connection:         &jetStreamConnection{js: sourceJetStream{}, cfg: JetStreamConfig{OperationTimeout: time.Second}},
 		businessDeliveries: 3,
 		publisher:          publisher,
 	}
 	msg.On("Subject").Return("events.created").Once()
 	msg.On("Data").Return([]byte("data")).Once()
 	msg.On("Headers").Return(natsdriver.Header{}).Once()
-	call := publisher.On("PublishMsg", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	call := publisher.On("PublishMsg", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(&jetstream.PubAck{Stream: "FAILED"}, nil).Once()
 	msg.On("DoubleAck", mock.MatchedBy(func(ctx context.Context) bool {
 		_, ok := ctx.Deadline()
 		return ok
 	})).Return(context.DeadlineExceeded).Once().NotBefore(call)
 
-	err := c.transferToDLQ(t.Context(), msg, &jetstream.MsgMetadata{Stream: "EVENTS", NumDelivered: 4})
+	err := c.transferToDLQ(t.Context(), msg, &jetstream.MsgMetadata{
+		Stream: "EVENTS", NumDelivered: 4, Timestamp: time.Unix(2, 0), Sequence: jetstream.SequencePair{Stream: 42},
+	})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	msg.AssertExpectations(t)
 	publisher.AssertExpectations(t)

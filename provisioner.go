@@ -72,6 +72,7 @@ func workStreamConfig(cfg StreamConfig) jetstream.StreamConfig {
 		Retention:         jetstream.WorkQueuePolicy,
 		Storage:           jetstream.FileStorage,
 		Replicas:          cfg.Replicas,
+		Duplicates:        cfg.DuplicateWindow,
 		MaxMsgs:           -1,
 		MaxMsgsPerSubject: -1,
 		MaxBytes:          -1,
@@ -80,7 +81,11 @@ func workStreamConfig(cfg StreamConfig) jetstream.StreamConfig {
 }
 
 func dlqStreamConfig(work StreamConfig, cfg DLQConfig) jetstream.StreamConfig {
-	dlq := workStreamConfig(StreamConfig{Name: cfg.Name, Replicas: cfg.Replicas})
+	dlq := workStreamConfig(StreamConfig{
+		Name:            cfg.Name,
+		Replicas:        cfg.Replicas,
+		DuplicateWindow: cfg.DuplicateWindow,
+	})
 	dlq.Subjects = make([]string, len(work.Subjects))
 	for i, subject := range work.Subjects {
 		dlq.Subjects[i] = dlqSubject(subject)
