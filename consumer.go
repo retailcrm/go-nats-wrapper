@@ -2,6 +2,8 @@ package natswrapper
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math/rand/v2"
 	"time"
 
@@ -18,15 +20,20 @@ type PullConsumer interface {
 }
 
 type pullConsumer struct {
-	cfg        PullConsumerConfig
-	connection *jetStreamConnection
-	consumer   jetstream.Consumer
-	messages   jetstream.MessagesContext
-	publisher  StreamPublisher
-	logger     *zap.Logger
+	cfg                PullConsumerConfig
+	businessDeliveries uint64
+	connection         *jetStreamConnection
+	consumer           jetstream.Consumer
+	messages           jetstream.MessagesContext
+	publisher          StreamPublisher
+	logger             *zap.Logger
 }
 
 func NewPullConsumer(cfg PullConsumerConfig, logger *zap.Logger) (PullConsumer, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+
 	ctx := context.Background()
 
 	connection, err := newJetStreamConnection(ctx, cfg.JetStream, logger)
@@ -44,18 +51,26 @@ func NewPullConsumer(cfg PullConsumerConfig, logger *zap.Logger) (PullConsumer, 
 		return nil, err
 	}
 
+	limit, err := businessDeliveryLimit(consumer.CachedInfo().Config.MaxDeliver, cfg.DLQStream != "")
+	if err != nil {
+		_ = connection.Close()
+
+		return nil, fmt.Errorf("consumer %s/%s: %w", cfg.Stream, cfg.Consumer, err)
+	}
+
 	if logger == nil {
 		logger = zap.NewNop()
 	}
 
 	cons := &pullConsumer{
-		cfg:        cfg,
-		connection: connection,
-		consumer:   consumer,
-		logger:     logger.With(zap.String("subsystem", cfg.Consumer)),
+		cfg:                cfg,
+		businessDeliveries: limit,
+		connection:         connection,
+		consumer:           consumer,
+		logger:             logger.With(zap.String("subsystem", cfg.Consumer)),
 	}
 
-	if cfg.DLQSubject != "" {
+	if cfg.DLQStream != "" {
 		cons.publisher = &streamPublisher{connection: connection}
 	}
 
@@ -72,7 +87,27 @@ func (c *pullConsumer) NextMessage(ctx context.Context) (jetstream.Msg, error) {
 		c.messages = messages
 	}
 
-	return c.messages.Next(jetstream.NextContext(ctx))
+	for {
+		msg, err := c.messages.Next(jetstream.NextContext(ctx))
+		if err != nil || c.publisher == nil {
+			return msg, err
+		}
+
+		meta, err := msg.Metadata()
+		if err != nil {
+			return nil, fmt.Errorf("read delivery metadata: %w", err)
+		}
+		if meta == nil || meta.NumDelivered == 0 {
+			return nil, errors.New("missing delivery count")
+		}
+		if meta.NumDelivered <= c.businessDeliveries {
+			return msg, nil
+		}
+
+		if err := c.transferToDLQ(ctx, msg, meta); err != nil {
+			return nil, err
+		}
+	}
 }
 
 func (c *pullConsumer) Ack(_ context.Context, message jetstream.Msg) error {
@@ -83,40 +118,58 @@ func (c *pullConsumer) Ack(_ context.Context, message jetstream.Msg) error {
 	return message.Ack()
 }
 
-func (c *pullConsumer) Nack(ctx context.Context, message jetstream.Msg) error {
+func (c *pullConsumer) Nack(_ context.Context, message jetstream.Msg) error {
 	if message == nil {
 		return ErrMessageRequired
 	}
 
-	if meta, err := message.Metadata(); err == nil && meta != nil {
-		if meta.NumDelivered >= uint64(c.cfg.MaxDeliver) {
-			c.logger.Debug(
-				"message delivery limit reached",
-				zap.ByteString("message", message.Data()),
-			)
-
-			if c.publisher != nil {
-				c.logger.Warn(
-					"publishing a message to dlq",
-					zap.String("dlq_subject", c.cfg.DLQSubject),
-				)
-
-				if err = c.publishToDLQ(ctx, message); err != nil {
-					return err
-				}
-			}
-
-			c.logger.Warn(
-				"acknowledging a message after reaching the delivery limit",
-				zap.Uint64("num_delivered", meta.NumDelivered),
-				zap.Int("max_deliver", c.cfg.MaxDeliver),
-			)
-
+	// With a DLQ even the last business delivery must be retried.
+	if c.publisher == nil {
+		meta, err := message.Metadata()
+		if err == nil && meta != nil && meta.NumDelivered >= c.businessDeliveries {
+			c.logger.Warn("acknowledging message at delivery limit without DLQ",
+				zap.Uint64("num_delivered", meta.NumDelivered))
 			return message.Ack()
 		}
 	}
-
 	return message.NakWithDelay(c.nakDelay())
+}
+
+func (c *pullConsumer) transferToDLQ(ctx context.Context, msg jetstream.Msg, meta *jetstream.MsgMetadata) error {
+	attempt := meta.NumDelivered - c.businessDeliveries
+	if attempt > dlqDeliveries {
+		return fmt.Errorf("unexpected DLQ delivery %d for %s/%s", meta.NumDelivered, meta.Stream, meta.Consumer)
+	}
+
+	err := c.publishToDLQ(ctx, msg, meta)
+	if err == nil {
+		ackCtx, cancel := c.connection.operationContext(ctx)
+		defer cancel()
+
+		if err := msg.DoubleAck(ackCtx); err != nil {
+			return fmt.Errorf("DLQ publication confirmed, original ack uncertain for %s sequence %d: %w", meta.Stream, meta.Sequence.Stream, err)
+		}
+		return nil
+	}
+
+	if attempt < dlqDeliveries {
+		c.logger.Warn("DLQ publication failed, retrying after delay", zap.Uint64("attempt", attempt), zap.Error(err))
+
+		return msg.NakWithDelay(c.nakDelay())
+	}
+
+	// Leave the original unacknowledged for operator recovery.
+	c.logger.Error(
+		"DLQ delivery attempts exhausted",
+		zap.String("stream", meta.Stream),
+		zap.String("consumer", meta.Consumer),
+		zap.String("subject", msg.Subject()),
+		zap.Uint64("stream_seq", meta.Sequence.Stream),
+		zap.Uint64("num_delivered", meta.NumDelivered),
+		zap.Error(err),
+	)
+
+	return nil
 }
 
 func (c *pullConsumer) nakDelay() time.Duration {
@@ -129,12 +182,30 @@ func (c *pullConsumer) nakDelay() time.Duration {
 	return c.cfg.NakDelay + jitter
 }
 
-func (c *pullConsumer) publishToDLQ(ctx context.Context, message jetstream.Msg) error {
-	_, err := c.publisher.PublishMsg(ctx, &natsdriver.Msg{
-		Subject: c.cfg.DLQSubject,
-		Header:  message.Headers(),
-		Data:    message.Data(),
-	})
+func (c *pullConsumer) publishToDLQ(ctx context.Context, message jetstream.Msg, meta *jetstream.MsgMetadata) error {
+	infoCtx, cancel := c.connection.operationContext(ctx)
+	stream, err := c.connection.js.Stream(infoCtx, meta.Stream)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("read source stream %q for DLQ: %w", meta.Stream, err)
+	}
+
+	id, err := dlqMessageID(stream.CachedInfo(), meta)
+	if err != nil {
+		return err
+	}
+
+	_, err = c.publisher.PublishMsg(
+		ctx,
+		&natsdriver.Msg{
+			Subject: dlqSubject(message.Subject()),
+			Header:  applicationHeaders(message.Headers()),
+			Data:    message.Data(),
+		},
+		jetstream.WithRetryAttempts(0),
+		jetstream.WithExpectStream(c.cfg.DLQStream),
+		jetstream.WithMsgID(id),
+	)
 
 	return err
 }
